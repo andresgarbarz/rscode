@@ -571,6 +571,8 @@ impl Workbench {
             auxiliary.push(json!({
                 "state": state,
                 "bounds": { "x": value(bounds.origin.x), "y": value(bounds.origin.y), "width": value(bounds.size.width), "height": value(bounds.size.height) },
+                // shortcut: editor windows keep no zoom level of their own yet (window_zoom.rs); restore one here
+                // when editorparts.state carries it.
                 "zoomLevel": 0,
                 "compact": self.is_compact_part(*part),
             }));
