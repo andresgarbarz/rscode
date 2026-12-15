@@ -598,7 +598,7 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
     let ui = ui.or_else(|| windows_state::stored_ui_state(&user_data, &location, open_windows.is_empty(), cx).filter(|_| !extension_tests));
     // windowImpl.ts `getZoomLevel`: the window's own level, else the `window.zoomLevel` setting.
     let custom_zoom_level = ui.and_then(|ui| ui.zoom_level);
-    let zoom_level = custom_zoom_level.or_else(|| settings.lock().unwrap().get_value(Some("window.zoomLevel"), &Overrides::default()).and_then(|value| value.as_f64())).unwrap_or(0.0).clamp(windows_state::MIN_ZOOM_LEVEL, windows_state::MAX_ZOOM_LEVEL);
+    let zoom_level = custom_zoom_level.unwrap_or_else(|| windows_state::configured_zoom_level(&settings.lock().unwrap())).clamp(windows_state::MIN_ZOOM_LEVEL, windows_state::MAX_ZOOM_LEVEL);
     // windowsStateHandler.ts `doGetNewWindowState` for a window without a stored state: `window.newWindowDimensions`.
     let last_active = cx.window_stack().unwrap_or_else(|| cx.windows()).into_iter().find_map(|handle| handle.downcast::<Workbench>());
     let last_active_bounds = last_active.and_then(|handle| handle.update(cx, |_, window, _| window.window_bounds()).ok());

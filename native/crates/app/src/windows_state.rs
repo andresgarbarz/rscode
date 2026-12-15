@@ -27,6 +27,12 @@ pub fn zoom_level_to_factor(level: f64) -> f32 {
     (1.2_f64.powf(level)) as f32
 }
 
+/// The `window.zoomLevel` setting, clamped to `MIN_ZOOM_LEVEL..=MAX_ZOOM_LEVEL`; `0` when it is not a number.
+pub fn configured_zoom_level(settings: &config::service::Settings) -> f64 {
+    let level = settings.get_value(Some("window.zoomLevel"), &config::configuration::Overrides::default()).and_then(|value| value.as_f64()).unwrap_or(0.);
+    level.clamp(MIN_ZOOM_LEVEL, MAX_ZOOM_LEVEL)
+}
+
 /// `IWindowState` of one window: its workspace file, folder (`folderUri`, of any scheme) or empty window backup
 /// folder, and `uiState`.
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -34,8 +34,12 @@ impl Workbench {
 
     /// The `window.zoomLevel` setting: the level a window follows until it has one of its own.
     pub(crate) fn configured_zoom_level(&self) -> f64 {
-        let level = self.settings.lock().unwrap().get_value(Some("window.zoomLevel"), &Overrides::default()).and_then(|value| value.as_f64()).unwrap_or(0.);
-        level.clamp(MIN_ZOOM_LEVEL, MAX_ZOOM_LEVEL)
+        crate::windows_state::configured_zoom_level(&self.settings.lock().unwrap())
+    }
+
+    /// The level an editor window opens at: the setting while `window.zoomPerWindow` is off, else none (zoom 1).
+    pub(crate) fn editor_window_zoom_level(&self) -> Option<f64> {
+        (!self.zoom_per_window()).then(|| self.configured_zoom_level())
     }
 
     /// The level this window shows: its own, else the setting.
@@ -46,7 +50,7 @@ impl Workbench {
     fn zoom_step(&mut self, delta: f64, window: &mut Window, cx: &mut Context<Self>) {
         // shortcut: a key in an editor window reaches its owner's workbench, but editor windows keep no zoom
         // level of their own yet; upgrade when editorparts.state carries one per part.
-        if window.root::<Workbench>().is_none() {
+        if window.root::<Workbench>().flatten().is_none() {
             return;
         }
         let level = (self.current_zoom_level() + delta).round();
@@ -64,7 +68,7 @@ impl Workbench {
 
     fn zoom_reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // shortcut: as `zoom_step`, editor windows have no zoom level of their own yet.
-        if window.root::<Workbench>().is_none() {
+        if window.root::<Workbench>().flatten().is_none() {
             return;
         }
         if self.zoom_per_window() {
@@ -98,6 +102,30 @@ impl Workbench {
         }
         window.set_zoom_factor(factor);
         cx.notify();
+    }
+
+    /// `windowImpl.ts` `onConfigurationUpdated`: a changed `window.zoomLevel`, or `window.zoomPerWindow` turning
+    /// off, zooms the windows that follow the setting. Deferred, because this runs inside the workbench's update.
+    pub(super) fn apply_configured_zoom(&mut self, cx: &mut Context<Self>) {
+        let level = self.configured_zoom_level();
+        let per_window = self.zoom_per_window();
+        let factor = zoom_level_to_factor(level);
+        cx.defer(move |cx| {
+            for handle in cx.windows() {
+                if let Some(workbench) = handle.downcast::<Workbench>() {
+                    let _ = workbench.update(cx, |workbench, window, cx| {
+                        if per_window && workbench.zoom_level.is_some() {
+                            return;
+                        }
+                        workbench.zoom_level = None;
+                        window.set_zoom_factor(factor);
+                        cx.notify();
+                    });
+                } else if !per_window {
+                    let _ = handle.update(cx, |_, window, _| window.set_zoom_factor(factor));
+                }
+            }
+        });
     }
 }
 

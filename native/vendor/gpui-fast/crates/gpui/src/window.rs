@@ -2653,7 +2653,13 @@ impl Window {
             let mut cx = cx.to_async();
             Box::new(move |event| {
                 handle
-                    .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
+                    .update(&mut cx, |_, window, cx| {
+                        // The platform reports positions in the display's logical pixels; the window lays out
+                        // and hit-tests in its own pixels, shrunk by the UI zoom factor. Events the app builds
+                        // itself already use the window's pixels, so only platform input is converted here.
+                        let event = event.scale_positions(1.0 / window.zoom_factor);
+                        window.dispatch_event(event, cx)
+                    })
                     .with_context(|| {
                         format!("dispatching input for window {:?}", handle.window_id())
                     })
@@ -6886,9 +6892,6 @@ impl Window {
     /// Dispatch a mouse, keyboard, or touch event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
-        // The platform reports positions in the display's logical pixels; a zoomed UI lays out
-        // and hit-tests in logical pixels shrunk by the zoom factor.
-        let event = event.scale_positions(1.0 / self.zoom_factor);
         if let Some(result) = crate::fast::beyond_window::outside_press::dispatch(self, &event, cx)
         {
             return result;
