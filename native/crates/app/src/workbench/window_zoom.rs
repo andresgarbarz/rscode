@@ -82,7 +82,7 @@ impl Workbench {
 
     /// `applyZoom(level, ApplyZoomTarget.ALL_WINDOWS)`: the setting changes and every window follows it.
     fn apply_zoom_to_all_windows(&mut self, level: f64, window: &mut Window, cx: &mut Context<Self>) {
-        self.update_user_setting("window.zoomLevel", json!(level));
+        self.update_user_setting("window.zoomLevel", json!(level as i64));
         let factor = zoom_level_to_factor(level);
         let current = window.window_handle();
         self.zoom_level = None;
@@ -183,6 +183,17 @@ mod tests {
         run(&workbench, "workbench.action.zoomIn", cx);
         run(&workbench, "workbench.action.zoomReset", cx);
         assert_eq!(zoom(cx, &workbench), (0., 1.), "Reset Zoom returns the window to the window.zoomLevel setting");
+    }
+
+    #[gpui::test]
+    fn the_default_shortcuts_zoom_the_window(cx: &mut TestAppContext) {
+        let (workbench, cx) = workbench(cx);
+        let no_user_keybindings = std::env::temp_dir().join("rscode-window-zoom-no-keybindings.json");
+        workbench.update(cx, |workbench, _| workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), no_user_keybindings));
+        cx.simulate_keystrokes(&crate::keybindings::primary_keys("secondary-="));
+        assert_eq!(zoom(cx, &workbench).0, 1.);
+        cx.simulate_keystrokes(&crate::keybindings::primary_keys("secondary--"));
+        assert_eq!(zoom(cx, &workbench), (0., 1.));
     }
 
     /// Platform input reaches a window through the callback GPUI's `reentrant_window` registers, which replaces the
