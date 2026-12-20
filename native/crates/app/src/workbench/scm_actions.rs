@@ -164,9 +164,12 @@ impl Workbench {
                 Outcome::done()
             });
         }
-        self.commands.register("scm.openInTerminal", |workbench, args, _, _| workbench.open_scm_root_in_external_terminal(&args));
+        self.commands.register("scm.openInTerminal", |workbench, args, _, cx| workbench.open_scm_root_in_external_terminal(&args, cx));
         self.commands.register("scm.openInIntegratedTerminal", |workbench, args, window, cx| {
             if let Some(root) = workbench.scm_root_of(&args) {
+                if let Err(error) = files::unc::check_unc_access(&root) {
+                    return Outcome::error(error.to_string());
+                }
                 workbench.create_terminal_in(root, window, cx);
             }
             Outcome::done()
@@ -369,16 +372,17 @@ impl Workbench {
         provider.root_uri["path"].is_string().then(|| PathBuf::from(crate::uri::json_fs_path(&provider.root_uri)))
     }
 
-    /// `scm.openInTerminal`, then externalTerminalService.ts `MacExternalTerminalService.spawnTerminal`:
-    /// `open -a <terminal.external.osxExec> <root>`.
-    fn open_scm_root_in_external_terminal(&self, args: &[Value]) -> Outcome {
+    /// `scm.openInTerminal`, then externalTerminalService.ts `spawnTerminal` with the root as cwd.
+    fn open_scm_root_in_external_terminal(&self, args: &[Value], cx: &mut Context<Self>) -> Outcome {
         let Some(root) = self.scm_root_of(args) else { return Outcome::done() };
-        let setting = self.setting("terminal.external.osxExec");
-        let terminal = setting.as_str().filter(|app| !app.is_empty()).unwrap_or("Terminal.app");
-        match std::process::Command::new("/usr/bin/open").arg("-a").arg(terminal).arg(&root).current_dir(&root).spawn() {
-            Ok(_) => Outcome::done(),
-            Err(error) => Outcome::error(format!("Opening {} in {terminal}: {error}", root.display())),
-        }
+        let launch = self.launch_external_terminal(Some(root.clone()), cx);
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        cx.spawn(async move |_, _| {
+            let result = launch.await.map(|()| Value::Null).map_err(|error| crate::commands::error_value(&format!("Opening {} in an external terminal: {error}", root.display())));
+            let _ = sender.send(result);
+        })
+        .detach();
+        Outcome::Pending(receiver)
     }
 
     /// The context keys of the view's title (`view`, `ContextKeys` of scmViewPane.ts) and its `config.` reads.
@@ -421,8 +425,8 @@ impl Workbench {
         self.more_actions_button("scm-title-more", SCM_CHANGES_VIEW, MenuId::ScmTitle, context, args, foreground, cx)
     }
 
-    /// A toolbar's "More Actions..." button of `view`: the menu's actions outside `navigation`, submenus inline
-    /// between separators.
+    /// A toolbar's "More Actions..." button of `view`: the menu's actions outside `navigation`, keeping submenus
+    /// nested.
     pub(super) fn more_actions_button(&self, id: &'static str, view: &'static str, menu: MenuId, context: crate::contextkey::KeyContext, args: Vec<Value>, foreground: Rgba, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let (click_context, click_args) = (context.clone(), args.clone());
         self.icon("ellipsis", 22., 16., foreground)
@@ -447,7 +451,7 @@ impl Workbench {
     }
 
     fn show_more_actions(&mut self, view: &str, menu: MenuId, context: &crate::contextkey::KeyContext, position: gpui::Point<gpui::Pixels>, args: Vec<Value>, window: &mut Window, cx: &mut Context<Self>) {
-        let actions = flatten_submenus(self.menu_actions_outside(menu, "navigation", context));
+        let actions = self.menu_actions_outside(menu, "navigation", context);
         let actions = self.view_secondary_actions(view, actions);
         self.show_context_menu_actions(actions, context, Bounds::new(position, Default::default()), args, window, cx);
     }
@@ -692,39 +696,17 @@ fn history_item_arg(history_item: &HistoryItem) -> Value {
     })
 }
 
-/// Submenus as their actions between separators; a nested submenu (View & Sort's Repositories) stays one.
-fn flatten_submenus(actions: Vec<MenuAction>) -> Vec<MenuAction> {
-    let mut flat: Vec<MenuAction> = Vec::new();
-    for action in actions {
-        match action {
-            MenuAction::Submenu { actions, .. } => {
-                if flat.last().is_some_and(|last| *last != MenuAction::Separator) {
-                    flat.push(MenuAction::Separator);
-                }
-                flat.extend(actions);
-                flat.push(MenuAction::Separator);
-            }
-            MenuAction::Separator if flat.last().is_none_or(|last| *last == MenuAction::Separator) => {}
-            action => flat.push(action),
-        }
-    }
-    if flat.last() == Some(&MenuAction::Separator) {
-        flat.pop();
-    }
-    flat
-}
-
 /// The menu items of scmViewPane.ts, scm.contribution.ts and scmHistoryViewPane.ts: menu, command or submenu, title,
 /// group, order, `when`, precondition and `toggled`.
-type Row = (MenuId, &'static str, &'static str, &'static str, f64, Option<&'static str>, Option<&'static str>, Option<&'static str>);
+type Row = (MenuId, &'static str, fn() -> String, &'static str, f64, Option<&'static str>, Option<&'static str>, Option<&'static str>);
 const SCM_MENUS: &[Row] = &[
-    (MenuId::ScmTitle, "", "View & Sort", "0_view&sort", 1., Some("view == 'workbench.scm' && scmRepositoryCount != 0"), None, None),
+    (MenuId::ScmTitle, "", || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmViewPane#sortAction"), "View & Sort").into_owned(), "0_view&sort", 1., Some("view == 'workbench.scm' && scmRepositoryCount != 0"), None, None),
     // Not listed: setListViewModeNavigation and setTreeViewModeNavigation, `isHiddenByDefault` and the port has no
     // toolbar context menu that shows a hidden action.
     (
         MenuId::ScmTitle,
         "workbench.scm.action.collapseAllRepositories",
-        "Collapse All Repositories",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmViewPane#collapse all"), "Collapse All Repositories").into_owned(),
         "navigation",
         0.,
         Some("view == 'workbench.scm' && scmViewIsAnyRepositoryCollapsible == true && scmViewAreAllRepositoriesCollapsed == false"),
@@ -734,23 +716,68 @@ const SCM_MENUS: &[Row] = &[
     (
         MenuId::ScmTitle,
         "workbench.scm.action.expandAllRepositories",
-        "Expand All Repositories",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmViewPane#expand all"), "Expand All Repositories").into_owned(),
         "navigation",
         0.,
         Some("view == 'workbench.scm' && scmViewIsAnyRepositoryCollapsible == true && scmViewAreAllRepositoriesCollapsed == true"),
         None,
         None,
     ),
-    (MenuId::ScmViewSort, "", "Repositories", "0_repositories", 0., Some("scmRepositoryCount > 1"), None, None),
-    (MenuId::ScmViewSort, "workbench.scm.action.setListViewMode", "View as List", "1_viewmode", 0., None, None, Some("scmViewMode == 'list'")),
-    (MenuId::ScmViewSort, "workbench.scm.action.setTreeViewMode", "View as Tree", "1_viewmode", 0., None, None, Some("scmViewMode == 'tree'")),
-    (MenuId::ScmViewSort, "workbench.scm.action.setSortKey.name", "Sort Changes by Name", "2_sort", 0., None, Some("scmViewMode == 'list'"), Some("scmViewSortKey == 'name'")),
-    (MenuId::ScmViewSort, "workbench.scm.action.setSortKey.path", "Sort Changes by Path", "2_sort", 0., None, Some("scmViewMode == 'list'"), Some("scmViewSortKey == 'path'")),
-    (MenuId::ScmViewSort, "workbench.scm.action.setSortKey.status", "Sort Changes by Status", "2_sort", 0., None, Some("scmViewMode == 'list'"), Some("scmViewSortKey == 'status'")),
+    (MenuId::ScmViewSort, "", || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmViewPane#repositories"), "Repositories").into_owned(), "0_repositories", 0., Some("scmRepositoryCount > 1"), None, None),
+    (
+        MenuId::ScmViewSort,
+        "workbench.scm.action.setListViewMode",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmViewPane#setListViewMode"), "View as List").into_owned(),
+        "1_viewmode",
+        0.,
+        None,
+        None,
+        Some("scmViewMode == 'list'"),
+    ),
+    (
+        MenuId::ScmViewSort,
+        "workbench.scm.action.setTreeViewMode",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmViewPane#setTreeViewMode"), "View as Tree").into_owned(),
+        "1_viewmode",
+        0.,
+        None,
+        None,
+        Some("scmViewMode == 'tree'"),
+    ),
+    (
+        MenuId::ScmViewSort,
+        "workbench.scm.action.setSortKey.name",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmViewPane#sortChangesByName"), "Sort Changes by Name").into_owned(),
+        "2_sort",
+        0.,
+        None,
+        Some("scmViewMode == 'list'"),
+        Some("scmViewSortKey == 'name'"),
+    ),
+    (
+        MenuId::ScmViewSort,
+        "workbench.scm.action.setSortKey.path",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmViewPane#sortChangesByPath"), "Sort Changes by Path").into_owned(),
+        "2_sort",
+        0.,
+        None,
+        Some("scmViewMode == 'list'"),
+        Some("scmViewSortKey == 'path'"),
+    ),
+    (
+        MenuId::ScmViewSort,
+        "workbench.scm.action.setSortKey.status",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmViewPane#sortChangesByStatus"), "Sort Changes by Status").into_owned(),
+        "2_sort",
+        0.,
+        None,
+        Some("scmViewMode == 'list'"),
+        Some("scmViewSortKey == 'status'"),
+    ),
     (
         MenuId::ScmViewSort,
         "workbench.scm.action.toggleShowStructuralDiff",
-        "Show Structural Diff",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmViewPane#showStructuralDiff"), "Show Structural Diff").into_owned(),
         "3_structuralDiff",
         1.,
         Some("config.scm.structuralDiff.enabled == true && scmViewHasStructuralDiffProvider"),
@@ -760,7 +787,7 @@ const SCM_MENUS: &[Row] = &[
     (
         MenuId::ScmSourceControl,
         "scm.openInTerminal",
-        "Open in External Terminal",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scm.contribution#open in external terminal"), "Open in External Terminal").into_owned(),
         "99_terminal",
         0.,
         Some("remoteName == '' && scmProviderHasRootUri == true && (config.terminal.sourceControlRepositoriesKind == 'external' || config.terminal.sourceControlRepositoriesKind == 'both')"),
@@ -770,32 +797,176 @@ const SCM_MENUS: &[Row] = &[
     (
         MenuId::ScmSourceControl,
         "scm.openInIntegratedTerminal",
-        "Open in Integrated Terminal",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scm.contribution#open in integrated terminal"), "Open in Integrated Terminal").into_owned(),
         "99_terminal",
         0.,
         Some("scmProviderHasRootUri == true && (config.terminal.sourceControlRepositoriesKind == 'integrated' || config.terminal.sourceControlRepositoriesKind == 'both')"),
         None,
         None,
     ),
-    (MenuId::ScmRepositories, "workbench.scm.action.repositories.setSortKey.discoveryTime", "Sort by Discovery Time", "1_sort", 0., None, None, Some("scmRepositorySortKey == 'discoveryTime'")),
-    (MenuId::ScmRepositories, "workbench.scm.action.repositories.setSortKey.name", "Sort by Name", "1_sort", 0., None, None, Some("scmRepositorySortKey == 'name'")),
-    (MenuId::ScmRepositories, "workbench.scm.action.repositories.setSortKey.path", "Sort by Path", "1_sort", 0., None, None, Some("scmRepositorySortKey == 'path'")),
-    (MenuId::ScmRepositories, "workbench.scm.action.repositories.setSelectionMode.single", "Select Single Repository", "2_selectionMode", 1., Some("scm.providerCount && scm.providerCount > 1"), None, Some("scmRepositorySelectionMode == 'single'")),
-    (MenuId::ScmRepositories, "workbench.scm.action.repositories.setSelectionMode.multiple", "Select Multiple Repositories", "2_selectionMode", 2., Some("scm.providerCount && scm.providerCount > 1"), None, Some("scmRepositorySelectionMode == 'multiple'")),
-    (MenuId::ScmSourceControlTitle, "workbench.scm.action.repositories.setSortKey.discoveryTime", "Sort by Discovery Time", "1_sort", 0., None, None, Some("scmRepositorySortKey == 'discoveryTime'")),
-    (MenuId::ScmSourceControlTitle, "workbench.scm.action.repositories.setSortKey.name", "Sort by Name", "1_sort", 0., None, None, Some("scmRepositorySortKey == 'name'")),
-    (MenuId::ScmSourceControlTitle, "workbench.scm.action.repositories.setSortKey.path", "Sort by Path", "1_sort", 0., None, None, Some("scmRepositorySortKey == 'path'")),
-    (MenuId::ScmSourceControlTitle, "workbench.scm.action.repositories.setSelectionMode.single", "Select Single Repository", "2_selectionMode", 1., Some("scm.providerCount && scm.providerCount > 1"), None, Some("scmRepositorySelectionMode == 'single'")),
-    (MenuId::ScmSourceControlTitle, "workbench.scm.action.repositories.setSelectionMode.multiple", "Select Multiple Repositories", "2_selectionMode", 2., Some("scm.providerCount && scm.providerCount > 1"), None, Some("scmRepositorySelectionMode == 'multiple'")),
-    (MenuId::ScmHistoryTitle, PICK_HISTORY_ITEM_REFS, "History Item Reference Picker", "navigation", 1., None, Some("scmHistoryItemCount != 0"), None),
-    (MenuId::ScmHistoryTitle, "workbench.scm.action.graph.revealCurrentHistoryItem", "Go to Current History Item", "navigation", 2., None, Some("scmHistoryItemCount != 0 && scmCurrentHistoryItemRefInFilter == true"), None),
-    (MenuId::ScmHistoryTitle, "workbench.scm.action.graph.refresh", "Refresh", "navigation", 1000., None, None, None),
-    (MenuId::ScmHistoryTitle, "workbench.scm.action.graph.setListViewMode", "View as List", "9_viewmode", 1., None, None, Some("scmHistoryViewMode == 'list'")),
-    (MenuId::ScmHistoryTitle, "workbench.scm.action.graph.setTreeViewMode", "View as Tree", "9_viewmode", 2., None, None, Some("scmHistoryViewMode == 'tree'")),
-    (MenuId::ScmHistoryItemContext, "workbench.scm.action.graph.viewChanges", "Open Changes", "inline", 1., None, None, None),
-    (MenuId::ScmHistoryItemContext, "workbench.scm.action.graph.viewChanges", "Open Changes", "0_view", 1., None, None, None),
-    (MenuId::ScmHistoryItemChangeContext, "workbench.scm.action.graph.openFile", "Open File", "inline", 1., None, None, None),
-    (MenuId::ScmHistoryItemChangeContext, "workbench.scm.action.graph.openFile", "Open File", "0_view", 1., None, None, None),
+    (
+        MenuId::ScmRepositories,
+        "workbench.scm.action.repositories.setSortKey.discoveryTime",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmViewPane#repositorySortByDiscoveryTime"), "Sort by Discovery Time").into_owned(),
+        "1_sort",
+        0.,
+        None,
+        None,
+        Some("scmRepositorySortKey == 'discoveryTime'"),
+    ),
+    (
+        MenuId::ScmRepositories,
+        "workbench.scm.action.repositories.setSortKey.name",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmViewPane#repositorySortByName"), "Sort by Name").into_owned(),
+        "1_sort",
+        0.,
+        None,
+        None,
+        Some("scmRepositorySortKey == 'name'"),
+    ),
+    (
+        MenuId::ScmRepositories,
+        "workbench.scm.action.repositories.setSortKey.path",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmViewPane#repositorySortByPath"), "Sort by Path").into_owned(),
+        "1_sort",
+        0.,
+        None,
+        None,
+        Some("scmRepositorySortKey == 'path'"),
+    ),
+    (
+        MenuId::ScmRepositories,
+        "workbench.scm.action.repositories.setSelectionMode.single",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmViewPane#repositorySingleSelectionMode"), "Select Single Repository").into_owned(),
+        "2_selectionMode",
+        1.,
+        Some("scm.providerCount && scm.providerCount > 1"),
+        None,
+        Some("scmRepositorySelectionMode == 'single'"),
+    ),
+    (
+        MenuId::ScmRepositories,
+        "workbench.scm.action.repositories.setSelectionMode.multiple",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmViewPane#repositoryMultiSelectionMode"), "Select Multiple Repositories").into_owned(),
+        "2_selectionMode",
+        2.,
+        Some("scm.providerCount && scm.providerCount > 1"),
+        None,
+        Some("scmRepositorySelectionMode == 'multiple'"),
+    ),
+    (
+        MenuId::ScmSourceControlTitle,
+        "workbench.scm.action.repositories.setSortKey.discoveryTime",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmViewPane#repositorySortByDiscoveryTime"), "Sort by Discovery Time").into_owned(),
+        "1_sort",
+        0.,
+        None,
+        None,
+        Some("scmRepositorySortKey == 'discoveryTime'"),
+    ),
+    (
+        MenuId::ScmSourceControlTitle,
+        "workbench.scm.action.repositories.setSortKey.name",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmViewPane#repositorySortByName"), "Sort by Name").into_owned(),
+        "1_sort",
+        0.,
+        None,
+        None,
+        Some("scmRepositorySortKey == 'name'"),
+    ),
+    (
+        MenuId::ScmSourceControlTitle,
+        "workbench.scm.action.repositories.setSortKey.path",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmViewPane#repositorySortByPath"), "Sort by Path").into_owned(),
+        "1_sort",
+        0.,
+        None,
+        None,
+        Some("scmRepositorySortKey == 'path'"),
+    ),
+    (
+        MenuId::ScmSourceControlTitle,
+        "workbench.scm.action.repositories.setSelectionMode.single",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmViewPane#repositorySingleSelectionMode"), "Select Single Repository").into_owned(),
+        "2_selectionMode",
+        1.,
+        Some("scm.providerCount && scm.providerCount > 1"),
+        None,
+        Some("scmRepositorySelectionMode == 'single'"),
+    ),
+    (
+        MenuId::ScmSourceControlTitle,
+        "workbench.scm.action.repositories.setSelectionMode.multiple",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmViewPane#repositoryMultiSelectionMode"), "Select Multiple Repositories").into_owned(),
+        "2_selectionMode",
+        2.,
+        Some("scm.providerCount && scm.providerCount > 1"),
+        None,
+        Some("scmRepositorySelectionMode == 'multiple'"),
+    ),
+    (
+        MenuId::ScmHistoryTitle,
+        PICK_HISTORY_ITEM_REFS,
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmHistoryViewPane#referencePicker"), "History Item Reference Picker").into_owned(),
+        "navigation",
+        1.,
+        None,
+        Some("scmHistoryItemCount != 0"),
+        None,
+    ),
+    (
+        MenuId::ScmHistoryTitle,
+        "workbench.scm.action.graph.revealCurrentHistoryItem",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmHistoryViewPane#goToCurrentHistoryItem"), "Go to Current History Item").into_owned(),
+        "navigation",
+        2.,
+        None,
+        Some("scmHistoryItemCount != 0 && scmCurrentHistoryItemRefInFilter == true"),
+        None,
+    ),
+    (MenuId::ScmHistoryTitle, "workbench.scm.action.graph.refresh", || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmHistoryViewPane#refreshGraph"), "Refresh").into_owned(), "navigation", 1000., None, None, None),
+    (
+        MenuId::ScmHistoryTitle,
+        "workbench.scm.action.graph.setListViewMode",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmHistoryViewPane#setListViewMode"), "View as List").into_owned(),
+        "9_viewmode",
+        1.,
+        None,
+        None,
+        Some("scmHistoryViewMode == 'list'"),
+    ),
+    (
+        MenuId::ScmHistoryTitle,
+        "workbench.scm.action.graph.setTreeViewMode",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmHistoryViewPane#setTreeViewMode"), "View as Tree").into_owned(),
+        "9_viewmode",
+        2.,
+        None,
+        None,
+        Some("scmHistoryViewMode == 'tree'"),
+    ),
+    (
+        MenuId::ScmHistoryItemContext,
+        "workbench.scm.action.graph.viewChanges",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmHistoryViewPane#openChanges"), "Open Changes").into_owned(),
+        "inline",
+        1.,
+        None,
+        None,
+        None,
+    ),
+    (
+        MenuId::ScmHistoryItemContext,
+        "workbench.scm.action.graph.viewChanges",
+        || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmHistoryViewPane#openChanges"), "Open Changes").into_owned(),
+        "0_view",
+        1.,
+        None,
+        None,
+        None,
+    ),
+    (MenuId::ScmHistoryItemChangeContext, "workbench.scm.action.graph.openFile", || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmHistoryViewPane#openFile"), "Open File").into_owned(), "inline", 1., None, None, None),
+    (MenuId::ScmHistoryItemChangeContext, "workbench.scm.action.graph.openFile", || crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmHistoryViewPane#openFile"), "Open File").into_owned(), "0_view", 1., None, None, None),
 ];
 
 /// The codicons of the actions above (`icon` of their `Action2`).
@@ -819,7 +990,7 @@ pub fn menu_items() -> Vec<MenuItem> {
             "" => Entry::Submenu { submenu: MenuId::ScmViewSort, toggled: None },
             id => Entry::Command { id: id.to_string(), precondition: precondition.and_then(Expr::deserialize), toggled: Toggled::when(toggled.and_then(Expr::deserialize)), alt: None },
         };
-        items.push(MenuItem { menu, entry, title: title.to_string(), group: group.to_string(), order, when: when.and_then(Expr::deserialize) });
+        items.push(MenuItem { menu, entry, title: title(), group: group.to_string(), order, when: when.and_then(Expr::deserialize) });
     }
     items
 }

@@ -757,6 +757,62 @@ fn alt_click_on_a_markdown_file_link_opens_it_to_the_side(cx: &mut TestAppContex
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// markdownRenderer.ts `getMarkdownLinkOpenOptions` (#352736): a middle click on a hover's file link opens it in the
+/// modal editor when `workbench.editor.openLinksInModalOnMiddleClick` is on, and in the active group when it is off.
+#[gpui::test]
+fn middle_click_on_a_markdown_file_link_opens_it_in_the_modal_editor(cx: &mut TestAppContext) {
+    let (workbench, cx, dir, messages) = open_with_provider(cx, "middle-link");
+    let target = dir.join("b.txt");
+    std::fs::write(&target, "b\n").unwrap();
+    let link = config::uri::Uri::file(&target.to_string_lossy()).to_string(false);
+    let range = json!({ "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 5 });
+    let hover = json!({ "contents": [{ "value": format!("[bbbbbbbbbbbbbbbbbbbbbbbb]({link})") }], "range": range });
+    let file = dir.join("a.txt");
+    let middle_click = |cx: &mut gpui::VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, cx| workbench.open_file(file.clone(), true, window, cx));
+        workbench.update_in(cx, |workbench, window, cx| _ = workbench.execute_command("editor.action.showHover", vec![], window, cx));
+        cx.run_until_parked();
+        answer_hovers(&messages, hover.clone(), cx);
+        assert!(workbench.read_with(cx, |workbench, _| workbench.content_hover.shown.is_some()), "the hover shows");
+        let bounds = cx.debug_bounds("content-hover").expect("the hover draws");
+        let on_link = bounds.origin + point(gpui::px(40.), gpui::px(12.));
+        cx.simulate_mouse_down(on_link, gpui::MouseButton::Middle, gpui::Modifiers::none());
+        cx.simulate_mouse_up(on_link, gpui::MouseButton::Middle, gpui::Modifiers::none());
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| (workbench.modal_group_open(), workbench.editors.active().unwrap().document().path.clone()))
+    };
+    assert_eq!(middle_click(cx), (false, target.clone()), "off by default: the link opens in the active group");
+    workbench.update(cx, |workbench, _| workbench.update_user_setting("workbench.editor.openLinksInModalOnMiddleClick", json!(true)));
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.setting("workbench.editor.openLinksInModalOnMiddleClick")), json!(true));
+    assert_eq!(middle_click(cx), (true, target));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// markdownRenderer.ts getMarkdownLinkOpenOptions and codeEditorService.ts openCodeEditor: middle wins over Alt,
+/// and the editor resolver still picks the image preview.
+#[gpui::test]
+fn middle_click_on_a_markdown_image_link_opens_the_preview_in_the_modal_group(cx: &mut TestAppContext) {
+    let (workbench, cx, dir, _messages) = open(cx, "middle-image");
+    let image = dir.join("image.png");
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../port/fixtures/webviews/image.png"), &image).unwrap();
+    let link = config::uri::Uri::file(&image.to_string_lossy()).to_string(false);
+    workbench.update(cx, |workbench, _| workbench.update_user_setting("workbench.editor.openLinksInModalOnMiddleClick", json!(true)));
+    show_markdown(&workbench, cx, &format!("[Open the image preview]({link})"));
+    let on_link = cx.debug_bounds("content-hover").unwrap().origin + point(gpui::px(40.), gpui::px(12.));
+    cx.simulate_modifiers_change(gpui::Modifiers::alt());
+    cx.simulate_mouse_down(on_link, gpui::MouseButton::Middle, gpui::Modifiers::alt());
+    cx.simulate_mouse_up(on_link, gpui::MouseButton::Middle, gpui::Modifiers::alt());
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        let preview = workbench.modal_active_editor().expect("the link opens in the modal group");
+        let panel = workbench.webview_panel(&preview.document().path).expect("an image preview");
+        assert_eq!(panel.view_type, crate::workbench::media_preview::IMAGE_PREVIEW_EDITOR_ID);
+        assert_eq!(panel.title, "image.png");
+        assert_eq!(workbench.groups_in_grid_order().len(), 1);
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// contentHoverController.ts `_onEditorScrollChanged`: a scroll of the editor hides its hover. The scroll notifies
 /// the editor part alone; the hide runs in `Workbench::render`, which has to run for it.
 #[gpui::test]
@@ -797,5 +853,39 @@ fn terminal_output_keeps_the_editor_s_hover(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     assert!(workbench.read_with(cx, |workbench, _| workbench.content_hover.shown.is_some()), "the output leaves the hover");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// contentHoverWidget.ts: a tall hover placed above a line uses its clamped rendered height to compute `top`,
+/// so its bottom edge sits flush against the anchored line instead of floating above it.
+#[gpui::test]
+fn a_tall_hover_above_a_line_sits_flush_with_the_line(cx: &mut TestAppContext) {
+    let (workbench, cx, dir, _messages) = open_text(cx, "above-flush", &"line\n".repeat(40));
+    let paragraphs: Vec<String> = (1..=30).map(|n| format!("paragraph {n} {}", "lorem ipsum ".repeat(6))).collect();
+    let markdown = paragraphs.join("\n\n");
+    let anchor_line = 20;
+    workbench.update(cx, |workbench, cx| {
+        let model_id = workbench.editors.active().unwrap().model_id;
+        let (start, end) = (Position::new(anchor_line, 0), Position::new(anchor_line, 4));
+        let part = Part { participant: Participant::Markdown, ordinal: 0, start, end, content: PartContent::Markdown(vec![json!({ "value": markdown })]), source: None, copy_content: None };
+        let anchor = Anchor { model_id, line: anchor_line, start: 0, end: 4 };
+        workbench.set_content_hover_result(Some(Shown { anchor, parts: vec![part], complete: true, keyboard: true, initial_mouse: None, closest_distance: None, scroll: (0., 0.) }), cx);
+    });
+    for _ in 0..4 {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+    assert!(cx.debug_bounds("content-hover-sash-n").is_some() && cx.debug_bounds("content-hover-sash-s").is_none(), "above the line: north sash only");
+    let hover = cx.debug_bounds("content-hover").expect("the hover draws");
+    let (anchor_y, content_height) = workbench.read_with(cx, |workbench, _| {
+        let editor = workbench.editors.active().unwrap();
+        let view_line = editor.position_view_line(Position::new(anchor_line, 0), false);
+        let anchor_top = editor.line_top(view_line, workbench.editors.viewport) - editor.scroll.top;
+        let text_area = workbench.text_area_bounds.get();
+        (text_area.origin.y + anchor_top, workbench.content_hover.content_height.get())
+    });
+    let rendered_height = f32::from(hover.size.height);
+    assert!(content_height > rendered_height + 50., "hover content ({content_height}) must exceed its clamped height ({rendered_height})");
+    assert!((f32::from(hover.bottom()) - anchor_y).abs() <= 1., "hover bottom ({}) should sit flush against anchor_y ({anchor_y})", f32::from(hover.bottom()));
     let _ = std::fs::remove_dir_all(dir);
 }
