@@ -272,7 +272,7 @@ impl Workbench {
         if affects(change, "window.appIcon") {
             self.sync_app_icon();
         }
-        if affects(change, "window.zoomLevel") || affects(change, "window.zoomPerWindow") {
+        if affects(change, "window.zoomLevel") || (affects(change, "window.zoomPerWindow") && !self.zoom_per_window()) {
             self.apply_configured_zoom(cx);
         }
         if affects(change, exthost::stores::SETTING) || affects(change, exthost::stores::SERVICE_URL_SETTING) {

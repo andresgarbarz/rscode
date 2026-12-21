@@ -28,10 +28,14 @@ pub fn zoom_level_to_factor(level: f64) -> f32 {
     (1.2_f64.powf(level)) as f32
 }
 
-/// The `window.zoomLevel` setting, clamped to `MIN_ZOOM_LEVEL..=MAX_ZOOM_LEVEL`; `0` when it is not a number.
-pub fn configured_zoom_level(settings: &config::service::Settings) -> f64 {
-    let level = settings.get_value(Some("window.zoomLevel"), &config::configuration::Overrides::default()).and_then(|value| value.as_f64()).unwrap_or(0.);
+/// `applyZoom` caps every level it applies, also a stored one.
+pub fn clamp_zoom_level(level: f64) -> f64 {
     level.clamp(MIN_ZOOM_LEVEL, MAX_ZOOM_LEVEL)
+}
+
+/// The `window.zoomLevel` setting, capped; `0` when it is not a number.
+pub fn configured_zoom_level(settings: &config::service::Settings) -> f64 {
+    clamp_zoom_level(settings.get_value(Some("window.zoomLevel"), &config::configuration::Overrides::default()).and_then(|value| value.as_f64()).unwrap_or(0.))
 }
 
 /// `IWindowState` of one window: its workspace file, folder (`folderUri`, of any scheme) or empty window backup
@@ -265,7 +269,7 @@ fn parse(window: &Value) -> WindowState {
     let ui = &window["uiState"];
     let number = |key: &str| ui[key].as_f64();
     let ui = match (number("x"), number("y"), number("width"), number("height")) {
-        (Some(x), Some(y), Some(width), Some(height)) => Some(UiState { mode: ui["mode"].as_u64().unwrap_or(NORMAL), display: ui["display"].as_u64(), x, y, width, height, zoom_level: number("zoomLevel"), minimized: ui["minimized"] == true }),
+        (Some(x), Some(y), Some(width), Some(height)) => Some(UiState { mode: ui["mode"].as_u64().unwrap_or(NORMAL), display: ui["display"].as_u64(), x, y, width, height, zoom_level: number("zoomLevel").map(clamp_zoom_level), minimized: ui["minimized"] == true }),
         _ => None,
     };
     // `restoreWindowState`: `URI.parse` of the folder, any scheme.
@@ -313,6 +317,13 @@ mod tests {
 
     fn file_uri(path: &Path) -> Uri {
         Uri::file(&path.to_string_lossy())
+    }
+
+    /// `applyZoom` caps the level, so Zoom Out moves a window stored past the limit.
+    #[test]
+    fn a_stored_zoom_level_past_the_limit_is_capped() {
+        let window = parse(&json!({ "uiState": { "x": 0, "y": 0, "width": 800, "height": 600, "zoomLevel": 10 } }));
+        assert_eq!(window.ui.unwrap().zoom_level, Some(MAX_ZOOM_LEVEL));
     }
 
     #[test]

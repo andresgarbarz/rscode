@@ -55,6 +55,8 @@ struct AuxiliaryWindowState {
     /// The new window's empty group took the focus in Chromium, which scrolled the split view over the overflowing
     /// watermark wrapper (editorgroupview.css) 16px: the group draws 16px up until it is clicked or gets an editor.
     focus_scrolled: bool,
+    /// The window's zoom level (window_zoom.rs).
+    zoom_level: f64,
 }
 
 /// What the title bar of an editor window shows of the window's state.
@@ -71,6 +73,22 @@ impl AuxiliaryWindows {
 
     pub(super) fn active(&self) -> Option<u32> {
         self.active
+    }
+
+    /// Every open window of the workbench, its own first.
+    pub(super) fn handles(&self) -> Vec<AnyWindowHandle> {
+        self.main_window.into_iter().chain(self.windows.iter().filter_map(|window| window.handle.map(AnyWindowHandle::from))).collect()
+    }
+
+    pub(super) fn zoom_level(&self, part: u32) -> Option<f64> {
+        self.windows.iter().find(|window| window.part == part).map(|window| window.zoom_level)
+    }
+
+    /// The level of the window of `part`, of every editor window without one.
+    pub(super) fn set_zoom_level(&mut self, part: Option<u32>, level: f64) {
+        for window in self.windows.iter_mut().filter(|window| part.is_none_or(|part| window.part == part)) {
+            window.zoom_level = level;
+        }
     }
 
     fn part_of_window(&self, handle: AnyWindowHandle) -> Option<u32> {
@@ -290,7 +308,9 @@ impl Workbench {
         let group = self.editors.add_group(false);
         let layout = PartLayout::auxiliary(group, f32::from(bounds.size.width), f32::from(bounds.size.height));
         self.editor_groups.parked.push((part, layout));
-        self.auxiliary_windows.windows.push(AuxiliaryWindowState { part, handle: None, bounds: Rc::new(Cell::new(bounds)), compact: None, focus_scrolled: false });
+        // auxiliaryWindowService.ts `createContainer`: a new window takes the active window's zoom level.
+        let zoom_level = self.part_zoom_level(self.auxiliary_windows.active);
+        self.auxiliary_windows.windows.push(AuxiliaryWindowState { part, handle: None, bounds: Rc::new(Cell::new(bounds)), compact: None, focus_scrolled: false, zoom_level });
         self.auxiliary_windows.active = Some(part);
         self.open_auxiliary_window(part, bounds, cx);
         group
@@ -306,8 +326,7 @@ impl Workbench {
             // window.ts `WindowMinimumSize`.
             let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), titlebar: Some(titlebar), app_owns_titlebar_drag: true, window_min_size: Some(size(px(400.), px(270.))), app_id: crate::app_icon::window_app_id(), icon: crate::app_icon::window_icon(), window_decorations, ..Default::default() };
             let opened = cx.open_window_sync(options, |window, cx| {
-                // window.zoomPerWindow off: an editor window opens at the window.zoomLevel setting too.
-                if let Some(level) = workbench.upgrade().and_then(|workbench| workbench.read(cx).editor_window_zoom_level()) {
+                if let Some(level) = workbench.upgrade().and_then(|workbench| workbench.read(cx).auxiliary_windows.zoom_level(part)) {
                     window.set_zoom_factor(crate::windows_state::zoom_level_to_factor(level));
                 }
                 let closing = workbench.clone();
@@ -583,9 +602,7 @@ impl Workbench {
             auxiliary.push(json!({
                 "state": state,
                 "bounds": { "x": value(bounds.origin.x), "y": value(bounds.origin.y), "width": value(bounds.size.width), "height": value(bounds.size.height) },
-                // shortcut: editor windows keep no zoom level of their own yet (window_zoom.rs); restore one here
-                // when editorparts.state carries it.
-                "zoomLevel": 0,
+                "zoomLevel": self.auxiliary_windows.zoom_level(*part),
                 "compact": self.is_compact_part(*part),
             }));
         }
@@ -614,7 +631,8 @@ impl Workbench {
             let part = self.auxiliary_windows.last_part;
             let group = self.editors.add_group(false);
             self.editor_groups.parked.push((part, PartLayout::auxiliary(group, f32::from(bounds.size.width), f32::from(bounds.size.height))));
-            self.auxiliary_windows.windows.push(AuxiliaryWindowState { part, handle: None, bounds: Rc::new(Cell::new(bounds)), compact: None, focus_scrolled: false });
+            let zoom_level = stored["zoomLevel"].as_f64().map_or_else(|| self.current_zoom_level(), crate::windows_state::clamp_zoom_level);
+            self.auxiliary_windows.windows.push(AuxiliaryWindowState { part, handle: None, bounds: Rc::new(Cell::new(bounds)), compact: None, focus_scrolled: false, zoom_level });
             self.activate_group(group);
             self.restore_part_state(part, &stored["state"]);
             self.set_compact(part, stored["compact"] == true);

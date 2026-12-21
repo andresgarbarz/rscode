@@ -6861,7 +6861,12 @@ impl Window {
     /// Every `on_input` callback goes through here, `reentrant_window`'s included, as it replaces
     /// the one `new` registers.
     pub(crate) fn dispatch_platform_input(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
-        let event = event.scale_positions(1.0 / self.zoom_factor);
+        // The press nowhere is told by its exact position, which is no place in the window.
+        let event = if crate::fast::beyond_window::outside_press::is(&event) {
+            event
+        } else {
+            event.scale_positions(1.0 / self.zoom_factor)
+        };
         self.dispatch_event(event, cx)
     }
 

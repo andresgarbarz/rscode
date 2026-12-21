@@ -272,3 +272,52 @@ fn an_editor_windows_title_bar_shows_the_global_actions_until_compact(cx: &mut T
     window_cx.run_until_parked();
     assert_eq!(drawn(&mut window_cx), [false; 2]);
 }
+
+/// The zoom level of the main window and of the first editor window, once each window's factor agrees with it.
+fn zoom_levels(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) -> [f64; 2] {
+    let (parts, handles) = workbench.read_with(cx, |workbench, _| ([None, workbench.auxiliary_windows.part_ids().next()], workbench.auxiliary_windows.handles()));
+    std::array::from_fn(|index| {
+        let level = workbench.read_with(cx, |workbench, _| workbench.part_zoom_level(parts[index]));
+        let factor = handles[index].update(cx, |_, window, _| window.zoom_factor()).unwrap();
+        assert_eq!(factor, crate::windows_state::zoom_level_to_factor(level));
+        level
+    })
+}
+
+/// windowActions.ts zooms the active window; auxiliaryWindowService.ts opens a window at the active window's level,
+/// or at its stored one.
+#[gpui::test]
+fn an_editor_window_has_its_own_zoom_level(cx: &mut TestAppContext) {
+    let (_dir, workbench, cx) = workbench_with_settings("zoom", &["a.txt", "b.txt"], r#"{ "window.zoomLevel": 1 }"#, cx);
+    run(&workbench, "workbench.action.zoomIn", cx);
+    run(&workbench, "workbench.action.moveEditorToNewWindow", cx);
+    assert_eq!(zoom_levels(&workbench, cx), [2., 2.]);
+    let handle = editor_window(&workbench, cx);
+    run_in(handle, &workbench, "workbench.action.zoomIn", cx);
+    run_in(handle, &workbench, "workbench.action.zoomIn", cx);
+    assert_eq!(zoom_levels(&workbench, cx), [2., 4.]);
+    let storage = workbench.update(cx, |workbench, _| {
+        workbench.save_editor_part_state();
+        workbench.workspace_storage.clone()
+    });
+    run_in(handle, &workbench, "workbench.action.zoomReset", cx);
+    assert_eq!(zoom_levels(&workbench, cx), [2., 1.]);
+
+    let (_dir, restored, cx) = workbench_with("zoom-restored", &["a.txt"], &mut cx.cx);
+    restored.update(cx, |workbench, cx| {
+        workbench.workspace_storage = storage;
+        workbench.restore_auxiliary_windows(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(zoom_levels(&restored, cx), [0., 4.]);
+}
+
+#[gpui::test]
+fn shared_zoom_from_an_editor_window_zooms_every_window(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with_settings("zoom-shared", &["a.txt", "b.txt"], r#"{ "window.zoomPerWindow": false }"#, cx);
+    run(&workbench, "workbench.action.moveEditorToNewWindow", cx);
+    let handle = editor_window(&workbench, cx);
+    run_in(handle, &workbench, "workbench.action.zoomIn", cx);
+    assert_eq!(zoom_levels(&workbench, cx), [1., 1.]);
+    assert!(std::fs::read_to_string(dir.join("User/settings.json")).unwrap().contains(r#""window.zoomLevel": 1"#));
+}
