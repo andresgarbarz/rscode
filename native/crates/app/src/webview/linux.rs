@@ -400,7 +400,9 @@ impl Offscreen {
                 ScrollDelta::Lines(lines) | ScrollDelta::Pages(lines) => (-f64::from(lines.x), -f64::from(lines.y)),
                 ScrollDelta::Pixels(pixels) => (-f64::from(f32::from(pixels.x)) / 40., -f64::from(f32::from(pixels.y)) / 40.),
             };
-            view.send_scroll(event.position - origin, x, y, event.modifiers);
+            // GPUI divides scroll distances by the window's zoom factor, and WebKitGTK zooms the page itself.
+            let zoom = f64::from(window.zoom_factor());
+            view.send_scroll(event.position - origin, x * zoom, y * zoom, event.modifiers);
         });
     }
 
