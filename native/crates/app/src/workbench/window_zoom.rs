@@ -36,6 +36,12 @@ impl Workbench {
         self.zoom_level.unwrap_or_else(|| self.configured_zoom_level())
     }
 
+    /// windowImpl.ts `getZoomLevel` of a window that loads: its own `level`, else the setting.
+    pub(crate) fn restore_zoom_level(&mut self, level: Option<f64>, window: &mut Window) {
+        self.zoom_level = level;
+        window.set_zoom_factor(zoom_level_to_factor(self.current_zoom_level()));
+    }
+
     /// `getZoomLevel` of the window of `part`, the main window's without one.
     pub(super) fn part_zoom_level(&self, part: Option<u32>) -> f64 {
         part.and_then(|part| self.auxiliary_windows.zoom_level(part)).unwrap_or_else(|| self.current_zoom_level())
