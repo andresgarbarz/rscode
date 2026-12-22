@@ -23,9 +23,10 @@ pub const FULLSCREEN: u64 = 3;
 pub const MIN_ZOOM_LEVEL: f64 = -8.;
 pub const MAX_ZOOM_LEVEL: f64 = 8.;
 
-/// `zoomLevelToZoomFactor` of platform/window/common/window.ts: each level is 20% larger or smaller.
+/// `zoomLevelToZoomFactor` of platform/window/common/window.ts: each level is 20% larger or smaller, down to
+/// Chromium's smallest page zoom (page_zoom.cc `kMinimumBrowserZoomFactor`), which level -8 is past.
 pub fn zoom_level_to_factor(level: f64) -> f32 {
-    (1.2_f64.powf(level)) as f32
+    1.2_f64.powf(level).max(0.25) as f32
 }
 
 /// `applyZoom` caps every level it applies, also a stored one.
@@ -325,6 +326,14 @@ mod tests {
     fn a_stored_zoom_level_past_the_limit_is_capped() {
         let window = parse(&json!({ "uiState": { "x": 0, "y": 0, "width": 800, "height": 600, "zoomLevel": 10 } }));
         assert_eq!(window.ui.unwrap().zoom_level, Some(MAX_ZOOM_LEVEL));
+    }
+
+    /// VS Code's `devicePixelRatio` over the display's at these levels.
+    #[test]
+    fn the_smallest_zoom_factor_is_chromiums() {
+        assert_eq!(zoom_level_to_factor(MIN_ZOOM_LEVEL), 0.25);
+        assert!((zoom_level_to_factor(-7.) - 0.279_081_65).abs() < 1e-6);
+        assert!((zoom_level_to_factor(MAX_ZOOM_LEVEL) - 4.299_817).abs() < 1e-5);
     }
 
     #[test]
