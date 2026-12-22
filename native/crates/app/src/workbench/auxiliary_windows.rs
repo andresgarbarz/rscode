@@ -328,7 +328,7 @@ impl Workbench {
             let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), titlebar: Some(titlebar), app_owns_titlebar_drag: true, window_min_size: Some(size(px(400.), px(270.))), app_id: crate::app_icon::window_app_id(), icon: crate::app_icon::window_icon(), window_decorations, ..Default::default() };
             let opened = cx.open_window_sync(options, |window, cx| {
                 if let Some(level) = workbench.upgrade().and_then(|workbench| workbench.read(cx).auxiliary_windows.zoom_level(part)) {
-                    window.set_zoom_factor(crate::windows_state::zoom_level_to_factor(level));
+                    super::window_zoom::apply_zoom(level, window);
                 }
                 let closing = workbench.clone();
                 window.on_window_should_close(cx, move |_, cx| {
@@ -570,7 +570,7 @@ impl Workbench {
             .text_size(px(12.))
             // statusbarpart.css: the focused part's 1px `statusBar.focusBorder` outline, as in the main window.
             .when_some(self.theme.color("statusBar.focusBorder").filter(|_| self.status_bar_focus.is_focused(window) && !self.status_entry_focus.contains_key(&window_id)), |bar, border| {
-                let radius = px(if super::is_tahoe_or_newer() { 16. } else { 10. });
+                let radius = px(super::window_corner_radius(window));
                 bar.child(div().absolute().inset_0().border_1().rounded_bl(radius).rounded_br(radius).border_color(border))
             })
             .child(self.status_bar_side(self.editor_status_items(foreground, window, cx)).h(px(22.)))
@@ -637,7 +637,9 @@ impl Workbench {
             let part = self.auxiliary_windows.last_part;
             let group = self.editors.add_group(false);
             self.editor_groups.parked.push((part, PartLayout::auxiliary(group, f32::from(bounds.size.width), f32::from(bounds.size.height))));
-            let zoom_level = stored["zoomLevel"].as_f64().map_or_else(|| self.current_zoom_level(), crate::windows_state::clamp_zoom_level);
+            // Before window zoom every editor window was stored with the integer 0; a level of its own is a float.
+            let own_level = Some(&stored["zoomLevel"]).filter(|level| **level != json!(0)).and_then(Value::as_f64);
+            let zoom_level = own_level.map_or_else(|| self.current_zoom_level(), crate::windows_state::clamp_zoom_level);
             self.auxiliary_windows.windows.push(AuxiliaryWindowState { part, handle: None, bounds: Rc::new(Cell::new(bounds)), compact: None, focus_scrolled: false, zoom_level });
             self.activate_group(group);
             self.restore_part_state(part, &stored["state"]);

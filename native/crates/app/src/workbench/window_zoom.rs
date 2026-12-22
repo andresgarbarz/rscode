@@ -4,12 +4,36 @@
 //! windows together. Another workbench follows through its own settings.
 
 use config::configuration::Overrides;
-use gpui::{Context, Window};
+use gpui::{Context, Pixels, Window, px};
 use serde_json::json;
 
 use super::Workbench;
 use crate::commands::Outcome;
 use crate::windows_state::{MAX_ZOOM_LEVEL, MIN_ZOOM_LEVEL, zoom_level_to_factor};
+
+/// titlebarPart.ts `preventZoom` (titlebarpart.css `.counter-zoom`): zoomed out, the title bar stays as large as the
+/// window's own buttons. A title bar length times this is that length in the window's zoomed pixels.
+pub(super) fn title_bar_counter_zoom(window: &Window) -> f32 {
+    (1. / window.zoom_factor()).max(1.)
+}
+
+/// `px` for the title bar's lengths (`title_bar_counter_zoom`).
+pub(super) fn counter_zoomed(window: &Window) -> impl Fn(f32) -> Pixels + Copy + use<> {
+    let zoom = title_bar_counter_zoom(window);
+    move |length| px(length * zoom)
+}
+
+/// window.ts `applyZoom` on one window. macOS's buttons stay in the middle of the title bar (electron-browser
+/// titlebarPart.ts `layout`, window.ts `getMacOSWindowControlsPosition`).
+pub(super) fn apply_zoom(level: f64, window: &mut Window) {
+    let factor = zoom_level_to_factor(level);
+    window.set_zoom_factor(factor);
+    #[cfg(target_os = "macos")]
+    {
+        let offset = px((((35. * factor.max(1.)).round() - 14.) / 2.).floor());
+        window.set_traffic_light_position(gpui::point(offset, offset));
+    }
+}
 
 impl Workbench {
     pub(crate) fn register_window_zoom_commands(&mut self) {
@@ -39,7 +63,7 @@ impl Workbench {
     /// windowImpl.ts `getZoomLevel` of a window that loads: its own `level`, else the setting.
     pub(crate) fn restore_zoom_level(&mut self, level: Option<f64>, window: &mut Window) {
         self.zoom_level = level;
-        window.set_zoom_factor(zoom_level_to_factor(self.current_zoom_level()));
+        apply_zoom(self.current_zoom_level(), window);
     }
 
     /// `getZoomLevel` of the window of `part`, the main window's without one.
@@ -74,7 +98,7 @@ impl Workbench {
             Some(part) => self.auxiliary_windows.set_zoom_level(Some(part), level),
             None => self.set_main_zoom_level(level),
         }
-        window.set_zoom_factor(zoom_level_to_factor(level));
+        apply_zoom(level, window);
         cx.notify();
         Outcome::done()
     }
@@ -92,7 +116,7 @@ impl Workbench {
         let handles = self.auxiliary_windows.handles();
         cx.defer(move |cx| {
             for handle in handles {
-                let _ = handle.update(cx, |_, window, _| window.set_zoom_factor(zoom_level_to_factor(level)));
+                let _ = handle.update(cx, |_, window, _| apply_zoom(level, window));
             }
         });
         cx.notify();
@@ -190,6 +214,24 @@ mod tests {
         cx.run_until_parked();
         assert!(matches!(outcome, crate::commands::Outcome::Ready(Err(_))), "the command fails, which warns the user");
         assert_eq!(zoom(cx, &workbench), (0., 1.));
+    }
+
+    /// titlebarPart.ts `preventZoom`: the bar grows with the window, and shrinks no further than the window's buttons.
+    #[gpui::test]
+    fn the_title_bar_keeps_its_size_while_the_window_is_zoomed_out(cx: &mut TestAppContext) {
+        let (workbench, cx) = workbench(cx);
+        let mut sizes = |command: &str| {
+            run(&workbench, command, cx);
+            run(&workbench, command, cx);
+            let factor = zoom(cx, &workbench).1;
+            let mut on_screen = |selector: &'static str| (f32::from(cx.debug_bounds(selector).unwrap().size.height) * factor * 10.).round() / 10.;
+            let sizes = [on_screen("titlebar"), on_screen("command-center-center"), on_screen("workbench.action.togglePanel")];
+            run(&workbench, "workbench.action.zoomReset", cx);
+            sizes
+        };
+        assert_eq!(sizes("workbench.action.zoomOut"), [35., 24., 22.]);
+        // To the half pixel layout snaps to.
+        assert_eq!(sizes("workbench.action.zoomIn"), [50.5, 34.5, 31.5]);
     }
 
     /// Each window reads its own workspace's settings.

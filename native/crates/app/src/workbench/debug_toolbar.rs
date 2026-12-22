@@ -92,19 +92,19 @@ impl Workbench {
         }
     }
 
-    fn debug_toolbar_position(&self) -> (f32, f32) {
+    fn debug_toolbar_position(&self, window: &Window) -> (f32, f32) {
         if let Some(drag) = self.debug_view.toolbar_drag {
             return drag.current;
         }
         let storage = self.profile_storage.lock().unwrap();
         let x = storage.get(POSITION_KEY).and_then(|value| value.parse::<f32>().ok()).filter(|x| !x.is_nan()).unwrap_or(0.5);
-        let y = storage.get(Y_KEY).and_then(|value| value.parse::<f32>().ok()).unwrap_or_else(|| self.debug_toolbar_y_default());
+        let y = storage.get(Y_KEY).and_then(|value| value.parse::<f32>().ok()).unwrap_or_else(|| self.debug_toolbar_y_default(window));
         (x, y)
     }
 
     /// debugToolBar.ts `yDefault`: layout.ts `mainContainerOffset.top`, below the banner and the title bar.
-    fn debug_toolbar_y_default(&self) -> f32 {
-        self.banner_height() + self.title_bar_height(false)
+    fn debug_toolbar_y_default(&self, window: &Window) -> f32 {
+        self.banner_height() + self.title_bar_height(false) * super::window_zoom::title_bar_counter_zoom(window)
     }
 
     /// debugToolBar.ts `yRange`: from the top to the bottom of the title bar and the editor tabs.
@@ -141,7 +141,7 @@ impl Workbench {
             };
         }
         let window_width = f32::from(window.viewport_size().width);
-        let (x, y) = self.debug_toolbar_position();
+        let (x, y) = self.debug_toolbar_position(window);
         let y = y.clamp(0., self.debug_toolbar_y_max());
         let left = (x * window_width - width / 2.).clamp(0., (window_width - width).max(0.));
         let mut bar = div()
@@ -164,15 +164,15 @@ impl Workbench {
                     .id("debug-toolbar-drag-area")
                     .opacity(0.5)
                     .cursor_grab()
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |workbench, event: &MouseDownEvent, _, cx| {
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         // Double click on the gripper centers the toolbar again (#8250).
                         if event.click_count == 2 {
-                            workbench.store_debug_toolbar_position(0.5, workbench.debug_toolbar_y_default());
+                            workbench.store_debug_toolbar_position(0.5, workbench.debug_toolbar_y_default(window));
                             cx.notify();
                             return;
                         }
-                        let (x, y) = workbench.debug_toolbar_position();
+                        let (x, y) = workbench.debug_toolbar_position(window);
                         workbench.debug_view.toolbar_drag = Some(ToolbarDrag { origin: (f32::from(event.position.x), f32::from(event.position.y)), start: (x, y), current: (x, y) });
                     })),
             );

@@ -312,6 +312,39 @@ fn an_editor_window_has_its_own_zoom_level(cx: &mut TestAppContext) {
     assert_eq!(zoom_levels(&restored, cx), [0., 4.]);
 }
 
+/// Before window zoom every editor window was stored with the integer 0, which says nothing about its level.
+#[gpui::test]
+fn only_a_level_of_its_own_keeps_a_restored_editor_window_from_the_settings_zoom(cx: &mut TestAppContext) {
+    let zoomed = r#"{ "window.zoomLevel": 1 }"#;
+    let (_dir, workbench, cx) = workbench_with_settings("zoom-stored", &["a.txt", "b.txt"], zoomed, cx);
+    // Startup zooms a window to its setting; a test window has to ask for it.
+    run(&workbench, "workbench.action.zoomReset", cx);
+    run(&workbench, "workbench.action.moveEditorToNewWindow", cx);
+    let handle = editor_window(&workbench, cx);
+    run_in(handle, &workbench, "workbench.action.zoomOut", cx);
+    assert_eq!(zoom_levels(&workbench, cx), [1., 0.]);
+    let storage = workbench.update(cx, |workbench, _| {
+        workbench.save_editor_part_state();
+        workbench.workspace_storage.clone()
+    });
+    let restore = |name: &str, cx: &mut TestAppContext| {
+        let (_dir, restored, cx) = workbench_with_settings(name, &["a.txt"], zoomed, cx);
+        run(&restored, "workbench.action.zoomReset", cx);
+        restored.update(cx, |workbench, cx| {
+            workbench.workspace_storage = storage.clone();
+            workbench.restore_auxiliary_windows(cx);
+        });
+        cx.run_until_parked();
+        zoom_levels(&restored, cx)
+    };
+    assert_eq!(restore("zoom-stored-own", &mut cx.cx), [1., 0.]);
+
+    let memento = storage.lock().unwrap().get("memento/workbench.parts.editor").unwrap().to_string();
+    assert!(memento.contains(r#""zoomLevel":0.0"#));
+    storage.lock().unwrap().set("memento/workbench.parts.editor", memento.replace(r#""zoomLevel":0.0"#, r#""zoomLevel":0"#));
+    assert_eq!(restore("zoom-stored-legacy", &mut cx.cx), [1., 1.]);
+}
+
 #[gpui::test]
 fn shared_zoom_from_an_editor_window_zooms_every_window(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = workbench_with_settings("zoom-shared", &["a.txt", "b.txt"], r#"{ "window.zoomPerWindow": false }"#, cx);

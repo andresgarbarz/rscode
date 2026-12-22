@@ -68,7 +68,7 @@ pub struct Host {
     webview: RefCell<Option<ICoreWebView2>>,
     /// The frame last set, in the parent's physical pixels.
     frame: Cell<Option<RECT>>,
-    /// The window's zoom factor last set on the page.
+    /// The window's zoom factor the page has, or takes on with its controller.
     zoom: Cell<f64>,
     /// The webview was dropped: a controller arriving later is closed at once.
     closed: Cell<bool>,
@@ -89,12 +89,12 @@ impl Host {
 
     /// Zooms the page with its window (window_zoom.rs), as Chromium zooms an iframe: a CSS pixel stays a GPUI pixel.
     fn set_zoom(&self, zoom: f64) {
-        if self.zoom.replace(zoom) == zoom {
+        if self.zoom.get() == zoom {
             return;
         }
-        if let Some(controller) = &*self.controller.borrow() {
-            // SAFETY: a controller of this host, on its thread.
-            let _ = unsafe { controller.SetZoomFactor(zoom) };
+        // SAFETY: a controller of this host, on its thread.
+        if self.controller.borrow().as_ref().is_none_or(|controller| unsafe { controller.SetZoomFactor(zoom) }.is_ok()) {
+            self.zoom.set(zoom);
         }
     }
 
@@ -357,7 +357,10 @@ fn attach(host: &Host, environment: &ICoreWebView2Environment, controller: ICore
         if let Some(frame) = host.frame.get() {
             fit(&controller, frame);
         }
-        controller.SetZoomFactor(host.zoom.get())?;
+        // A refused zoom leaves the page at 100%: the next frame's `set_zoom` asks again.
+        if controller.SetZoomFactor(host.zoom.get()).is_err() {
+            host.zoom.set(1.);
+        }
         controller.SetIsVisible(host.requested_visible())?;
         *host.webview.borrow_mut() = Some(webview);
         *host.controller.borrow_mut() = Some(controller);
