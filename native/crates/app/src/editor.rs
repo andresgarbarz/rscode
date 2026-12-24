@@ -213,6 +213,13 @@ impl TextDocument {
         self.scheme == scheme && self.path == path
     }
 
+    /// For a Windows file tab, URI.toString folds the UNC host but preserves the share and file path.
+    pub fn matches_tab_resource(&self, scheme: &str, path: &Path) -> bool {
+        self.is(scheme, path) || cfg!(windows) && scheme == "file" && self.scheme == scheme
+            && matches!(path.components().next(), Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::UNC(..)))
+            && self.uri_string() == uri_string(scheme, path)
+    }
+
     /// uriIdentityService.ts `extUri.isEqual` for the disk, which has no PathCaseSensitive: a path in any case.
     pub fn is_on_disk(&self, scheme: &str, path: &Path) -> bool {
         self.scheme == scheme && on_disk(scheme) && self.path.to_string_lossy().to_lowercase() == path.to_string_lossy().to_lowercase()
@@ -1023,6 +1030,7 @@ pub struct GroupState {
     pub viewport: Viewport,
     unicode_banner_closed: bool,
     diff_part_width: Rc<Cell<f32>>,
+    diff_split_ratio: Rc<Cell<Option<f32>>>,
 }
 
 impl GroupState {
@@ -1103,6 +1111,8 @@ pub struct EditorGroup {
     pub viewport: Viewport,
     /// The width of the group's diff or multi diff editor, as last laid out.
     pub diff_part_width: Rc<Cell<f32>>,
+    /// diffEditorSash.ts `SashLayout.sashRatio` of the group's diff editor: the split the user dragged it to.
+    pub diff_split_ratio: Rc<Cell<Option<f32>>>,
     /// A line to center once the code editor has its first size: a diff opened before any editor showed (`revealFirstDiff`).
     pub reveal_after_layout: Option<Position>,
     /// unicodeHighlighter.ts `_bannerClosed`: the banner was closed for the model the code editor shows.
@@ -1476,6 +1486,15 @@ impl EditorGroup {
         self.activate(index);
     }
 
+    /// The file of an editor placeholder, read again: its editors in every group show `document` where they are.
+    pub fn resolve_placeholder(&mut self, document: TextDocument) {
+        let resolved = OpenEditor::new(document, false, 0, self.undo_redo.clone());
+        let is_placeholder = |editor: &OpenEditor| editor.document().is(&resolved.document().scheme, &resolved.document().path);
+        for editor in self.all_editors_mut().filter(|editor| is_placeholder(editor)) {
+            *editor = OpenEditor { sticky: editor.sticky, last_active: editor.last_active, ..OpenEditor::of_model(resolved.model.clone(), editor.preview, editor.model_id) };
+        }
+    }
+
     /// `replaceEditors`: the editor at `index` shows `model`, in the old editor's place in the tabs and the recency order.
     pub fn replace_model(&mut self, index: usize, model: SharedModel) {
         self.next_model_id += 1;
@@ -1589,7 +1608,7 @@ impl EditorGroup {
     pub fn add_side_group(&mut self, entry: u32) -> u32 {
         self.next_group_id += 1;
         let id = self.next_group_id;
-        self.other_groups.push(GroupState { id, editors: Vec::new(), recent: Vec::new(), viewport: self.viewport, unicode_banner_closed: false, diff_part_width: Rc::default() });
+        self.other_groups.push(GroupState { id, editors: Vec::new(), recent: Vec::new(), viewport: self.viewport, unicode_banner_closed: false, diff_part_width: Rc::default(), diff_split_ratio: Rc::default() });
         self.side_by_sides.insert(entry, id);
         id
     }
@@ -1641,6 +1660,7 @@ impl EditorGroup {
         std::mem::swap(&mut self.viewport, &mut group.viewport);
         std::mem::swap(&mut self.unicode_banner_closed, &mut group.unicode_banner_closed);
         std::mem::swap(&mut self.diff_part_width, &mut group.diff_part_width);
+        std::mem::swap(&mut self.diff_split_ratio, &mut group.diff_split_ratio);
         self.other_groups.push(group);
         self.group_mru.retain(|group| *group != id);
         self.group_mru.insert(0, previous);
@@ -1662,7 +1682,7 @@ impl EditorGroup {
     /// A group outside the grid (the panel's or the modal part's), made on first use.
     pub fn ensure_detached_group(&mut self, id: u32) {
         if self.id != id && self.group(id).is_none() {
-            self.other_groups.push(GroupState { id, editors: Vec::new(), recent: Vec::new(), viewport: self.viewport, unicode_banner_closed: false, diff_part_width: Rc::default() });
+            self.other_groups.push(GroupState { id, editors: Vec::new(), recent: Vec::new(), viewport: self.viewport, unicode_banner_closed: false, diff_part_width: Rc::default(), diff_split_ratio: Rc::default() });
         }
     }
 
@@ -1671,7 +1691,7 @@ impl EditorGroup {
     pub fn add_group(&mut self, copy_active: bool) -> u32 {
         self.next_group_id += 1;
         let id = self.next_group_id;
-        let mut group = GroupState { id, editors: Vec::new(), recent: Vec::new(), viewport: self.viewport, unicode_banner_closed: false, diff_part_width: Rc::default() };
+        let mut group = GroupState { id, editors: Vec::new(), recent: Vec::new(), viewport: self.viewport, unicode_banner_closed: false, diff_part_width: Rc::default(), diff_split_ratio: Rc::default() };
         if let Some(mut copy) = copy_active.then(|| self.copy_active()).flatten() {
             let source = self.active_tab().expect("copied from the active tab").model_id;
             self.copy_side_by_side(source, copy.model_id);
