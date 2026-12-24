@@ -610,6 +610,8 @@ pub(crate) fn load_in_window(handle: gpui::AnyWindowHandle, request: WindowReque
     let (prepared, ui) = prepare_window(request, cx)?;
     let zoom_level = ui.and_then(|ui| ui.zoom_level);
     workbench::host::replace_workbench(handle, activate, cx, |window, cx| {
+        // The window keeps the appearance it opened with; the workbench it takes now starts from this theme.
+        window.set_background_appearance(prepared.theme.window_background());
         let workbench = build_workbench(prepared, zoom_level, window, cx);
         // A reload leaves the window where it is, another folder brings it to the front (`relaunch_with`).
         workbench.report_startup_timings(Some(if activate { "ReopenedWindow" } else { "ReloadedWindow" }), cx);
@@ -833,7 +835,7 @@ fn prepare_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<(Prepa
 /// `getNewWindowState`, a restored window's size, place and mode (`ui`), the title bar and the frame. With whether it
 /// opens minimized, whether it uses simple full screen and its own zoom level.
 fn window_options(prepared: &PreparedWindow, ui: Option<windows_state::UiState>, cx: &mut App) -> (WindowOptions, bool, bool, Option<f64>) {
-    let PreparedWindow { workspace, backup_folder, user_data, settings, window_decorations, extension_tests, .. } = prepared;
+    let PreparedWindow { workspace, backup_folder, user_data, settings, theme, window_decorations, extension_tests, .. } = prepared;
     // Same size as the reference capture in port/tools/reference/ref-screenshot, so pixel diffs line up.
     let mut bounds = Bounds::centered(None, size(px(1024.), px(768.)), cx);
     // A half-point origin (an odd display height, e.g. 1650 px over screen sharing) makes the drawable 1 point taller.
@@ -859,7 +861,8 @@ fn window_options(prepared: &PreparedWindow, ui: Option<windows_state::UiState>,
     let (display_id, window_bounds) = ui.and_then(|ui| windows_state::window_bounds(ui, cx)).map_or((None, default_bounds), |(display, bounds)| (Some(display), bounds));
     // window.ts `WindowMinimumSize`.
     let window_min_size = Some(size(px(400.), px(270.)));
-    let options = WindowOptions { window_bounds: Some(window_bounds), display_id, titlebar: Some(titlebar), app_owns_titlebar_drag: true, window_min_size, app_id: crate::app_icon::window_app_id(), icon: crate::app_icon::window_icon(), focus: !minimized, window_decorations: *window_decorations, ..Default::default() };
+    // KWin's ext-background-effect draws the blur under the theme's translucent colors.
+    let options = WindowOptions { window_background: theme.window_background(), window_bounds: Some(window_bounds), display_id, titlebar: Some(titlebar), app_owns_titlebar_drag: true, window_min_size, app_id: crate::app_icon::window_app_id(), icon: crate::app_icon::window_icon(), focus: !minimized, window_decorations: *window_decorations, ..Default::default() };
     (options, minimized, simple_full_screen, zoom_level)
 }
 
@@ -967,6 +970,7 @@ fn build_workbench(prepared: PreparedWindow, zoom_level: Option<f64>, window: &m
         cx.quit();
     }
     workbench.restore_profile_state(storage.profile.clone(), application_storage);
+    workbench.start_kwin_blur(cx);
     workbench.restore_workspace_state(storage.workspace.clone());
     workbench.workspace_trust = workspace_trust;
     workbench.shared_storage = shared_storage;
@@ -1424,7 +1428,7 @@ fn apply_shell_env(_force_disable: bool, _user_data: &Path) -> Option<String> {
 }
 
 /// The built-in extensions: `VSCODE_GPUI_EXTENSIONS` (a checkout's set) or `<app root>/extensions`, then the dev
-/// system extensions and, run from a checkout, the port's own (port/extensions, which a package copies into `extensions`).
+/// system extensions and, run from a checkout, the port's own (extensions/builtin, which a package copies into `extensions`).
 pub(crate) fn scan_system_extensions(app_root: &Path) -> anyhow::Result<Vec<ScannedExtension>> {
     let extensions_dir = std::env::var_os("VSCODE_GPUI_EXTENSIONS").map(PathBuf::from).unwrap_or_else(|| app_root.join("extensions"));
     let mut extensions = scan_builtin_extensions(&extensions_dir)?;
@@ -1432,7 +1436,7 @@ pub(crate) fn scan_system_extensions(app_root: &Path) -> anyhow::Result<Vec<Scan
     let names = lists.into_iter().flatten().filter_map(|extension| extension["name"].as_str());
     extensions.extend(exthost::scan::scan_dev_system_extensions(app_root, names)?);
     if !product::is_bundled(app_root) {
-        extensions.extend(scan_builtin_extensions(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../port/extensions")))?);
+        extensions.extend(scan_builtin_extensions(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../extensions/builtin")))?);
     }
     Ok(extensions)
 }
