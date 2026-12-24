@@ -3654,7 +3654,13 @@ impl Window {
 
     /// Returns the regions of this window obscured by system UI and the keyboard.
     pub fn insets(&self) -> WindowInsets {
-        self.platform_window.insets()
+        let insets = self.platform_window.insets();
+        let scale = 1.0 / self.zoom_factor;
+        WindowInsets {
+            safe_area: insets.safe_area.map(|inset| *inset * scale),
+            ime: insets.ime.map(|inset| *inset * scale),
+            corner_radii: insets.corner_radii.map(|radius| *radius * scale),
+        }
     }
 
     /// Renders the current frame's scene to a texture and returns the pixel data as an RGBA image.
@@ -3737,7 +3743,9 @@ impl Window {
     /// During drawing this is a consistent frame snapshot. Outside drawing it
     /// reflects the latest platform sample, not a synchronous geometry query.
     pub fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
-        self.platform_window.visual_viewport_bounds()
+        self.platform_window
+            .visual_viewport_bounds()
+            .map(|pixels| pixels * (1.0 / self.zoom_factor))
     }
 
     /// Returns a conservative rectangle avoiding platform-known obscured content.
@@ -3745,7 +3753,7 @@ impl Window {
     /// Intersects the visual viewport with the full layout area inset by system
     /// safe areas and keyboard occlusion. Unknown overlays cannot be excluded.
     pub fn fully_visible_bounds(&self) -> Bounds<Pixels> {
-        let insets = self.platform_window.insets().effective();
+        let insets = self.insets().effective();
         let viewport = self.viewport_size();
         let left = insets.left.max(Pixels::ZERO).min(viewport.width);
         let top = insets.top.max(Pixels::ZERO).min(viewport.height);
@@ -9914,6 +9922,13 @@ mod tests {
                     window.fully_visible_bounds(),
                     Bounds::new(point(px(10.), px(60.)), size(px(370.), px(390.)))
                 );
+                window.set_zoom_factor(2.0);
+                assert_eq!(window.insets().effective().bottom, px(175.));
+                assert_eq!(
+                    window.fully_visible_bounds(),
+                    Bounds::new(point(px(5.), px(30.)), size(px(185.), px(195.)))
+                );
+                window.set_zoom_factor(1.0);
                 window.request_virtual_keyboard();
                 window.dismiss_virtual_keyboard();
                 assert!(focus.is_focused(window));
