@@ -482,6 +482,34 @@ mod tests {
         assert_eq!(workbench.read_with(cx, |workbench, _| workbench.debug.focus.session.clone()), Some("t".into()));
     }
 
+    /// debugToolBar.ts `yDefault`: below the title bar, which keeps its size on the screen while the window is zoomed out.
+    #[gpui::test]
+    fn the_toolbar_starts_and_resets_below_a_zoomed_out_title_bar(cx: &mut TestAppContext) {
+        let (workbench, cx) = stopped(cx);
+        for _ in 0..2 {
+            workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.zoomOut", Vec::new(), window, cx)));
+        }
+        cx.run_until_parked();
+        let zoom = cx.update(|window, _| window.zoom_factor());
+        let below_title_bar = cx.debug_bounds("titlebar").unwrap().bottom();
+        assert!((f32::from(below_title_bar) * zoom - 35.).abs() < 1., "{below_title_bar:?} at {zoom}");
+        let top = |cx: &mut gpui::VisualTestContext| cx.debug_bounds("debug-toolbar").unwrap().top();
+        assert!((top(cx) - below_title_bar).abs() < gpui::px(1.), "{:?} below {below_title_bar:?}", top(cx));
+
+        workbench.update(cx, |workbench, cx| {
+            workbench.store_debug_toolbar_position(0.2, 0.);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(top(cx), gpui::px(0.));
+        let toolbar = cx.debug_bounds("debug-toolbar").unwrap();
+        let gripper = toolbar.origin + gpui::point(gpui::px(2. + super::DRAG_AREA_WIDTH / 2.), toolbar.size.height / 2.);
+        // The platform reports the press in its own pixels.
+        cx.simulate_event(gpui::MouseDownEvent { button: gpui::MouseButton::Left, position: gripper * zoom, modifiers: gpui::Modifiers::none(), click_count: 2, first_mouse: false });
+        cx.run_until_parked();
+        assert!((top(cx) - below_title_bar).abs() < gpui::px(1.), "{:?} below {below_title_bar:?}", top(cx));
+    }
+
     /// menuEntryActionViewItem.ts `updateAltState`: Alt shows Stop's alt, Disconnect.
     #[gpui::test]
     fn alt_swaps_stop_for_disconnect(cx: &mut TestAppContext) {
